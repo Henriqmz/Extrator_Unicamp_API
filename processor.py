@@ -4,7 +4,7 @@ import time
 from typing import Optional, List
 import fitz
 from models import *
-from extractor import encontrar_labels_alternativas, map_image, linhas_por_coluna, IMG_REL_PREFIX, validar_e_abrir_pdf
+from extractor import encontrar_labels_alternativas, map_image, linhas_por_coluna, analisar_layout_pagina, IMG_REL_PREFIX, validar_e_abrir_pdf
 
 try:
     from google import genai
@@ -43,17 +43,48 @@ def obter_subtopicos_por_materia(materia: str) -> Optional[List[str]]:
     return None
 
 def extrair_textos_comp(texto):
-    padrao = r"(Texto para as questões ([\d,\se]+)\.\n)(.*?)(?=QUESTÃO|\Z)"
+    padroes = [
+        r"(?:^|\n)\s*((?:(?:TEXTO|Texto|INSTRU[ÇC][ÕO]ES?|Instru[çc][õo]es?)\s+PARA\s+(?:AS?\s+)?QUEST[ÕO]ES)\s+([\d,\seEaA]+)\.?:?\s*\n)(.*?)(?=(?:QUEST[ÃA]O\s+\d+|(?:TEXTO|Texto|INSTRU[ÇC][ÕO]ES?|Instru[çc][õo]es?)\s+PARA|(?:O\s+)?texto\s+(?:a\s+seguir\s+)?[ée]\s+comum|\Z))",
+        r"(?:^|\n)\s*((?:(?:O\s+)?texto\s+(?:a\s+seguir\s+|abaixo\s+)?[ée]\s+comum\s+[àa]s\s+quest[õo]es)\s+([\d,\seEaA]+)\.?:?\s*\n)(.*?)(?=(?:QUEST[ÃA]O\s+\d+|(?:TEXTO|Texto)\s+PARA|\Z))",
+        r"(?:^|\n)\s*((?:Texto\s+comum\s+[àa]s\s+quest[õo]es)\s+([\d,\seEaA]+)\.?:?\s*\n)(.*?)(?=(?:QUEST[ÃA]O\s+\d+|Texto\s+comum|\Z))",
+        r"(?:^|\n)\s*((?:USE\s+O[S]?\s+TEXTO[S]?\s+.*?\s+PARA\s+(?:RESPONDER\s+[ÀA]S\s+|AS?\s+)?QUEST[ÕO]ES)\s+([\d,\seEaA]+)\.?:?\s*\n)(.*?)(?=(?:QUEST[ÃA]O\s+\d+|USE\s+O[S]?\s+TEXTO[S]?|\Z))",
+        r"(?:^|\n)\s*((?:Leia\s+.*?\s+para\s+(?:responder\s+[àa]s\s+|as?\s+)?quest[õo]es)\s+([\d,\seEaA]+)\.?:?\s*\n)(.*?)(?=(?:QUEST[ÃA]O\s+\d+|Leia\s+|\Z))",
+        r"(?:^|\n)\s*((?:Leia\s+.*?\s+e\s+responda\s+[àa]s\s+quest[õo]es)\s+([\d,\seEaA]+)\.?:?\s*\n)(.*?)(?=(?:QUEST[ÃA]O\s+\d+|Leia\s+|\Z))",
+        r"(?:^|\n)\s*((?:Considere\s+.*?\s+para\s+(?:responder\s+[àa]s\s+|as?\s+)?quest[õo]es)\s+([\d,\seEaA]+)\.?:?\s*\n)(.*?)(?=(?:QUEST[ÃA]O\s+\d+|Considere\s+|\Z))",
+        r"(?:^|\n)\s*((?:Para\s+(?:as\s+)?quest[õo]es\s+([\d,\seEaA]+),?\s+(?:leia|considere)[^\n]*\n))(.*?)(?=(?:QUEST[ÃA]O\s+\d+|Para\s+(?:as\s+)?quest[õo]es|\Z))",
+        r"(?:^|\n)\s*((?:O\s+texto\s+(?:abaixo|a\s+seguir)\s+ser[áa]\s+utilizado\s+nas\s+quest[õo]es)\s+([\d,\seEaA]+)\.?:?\s*\n)(.*?)(?=(?:QUEST[ÃA]O\s+\d+|O\s+texto|\Z))",
+        r"(?:^|\n)\s*((?:PARA\s+QUEST[ÕO]ES\s+([\d,\seEaA]+)\.?:?\s*\n))(.*?)(?=(?:QUEST[ÃA]O\s+\d+|PARA\s+QUEST[ÕO]ES|\Z))"
+    ]
     resultados = []
-    for match in re.finditer(padrao, texto, re.DOTALL):
-        numeros = re.findall(r"\d+", match.group(2))
-        conteudo = match.group(3).strip()
-        resultados.append(
-            TextoComplementar(
-                metadadosComp=MetadadosComp(codigos_questoes=numeros),
-                conteudoComp=ConteudoComp(enunciado=conteudo)
+    vistos = set()
+    for p in padroes:
+        for match in re.finditer(p, texto, re.DOTALL | re.IGNORECASE):
+            raw_nums = match.group(2)
+            m_rng = re.search(r"(\d+)\s*(?:a|à|A|À)\s*(\d+)", raw_nums)
+            if m_rng:
+                n1, n2 = int(m_rng.group(1)), int(m_rng.group(2))
+                if 0 < n2 - n1 <= 8:
+                    numeros = [str(x) for x in range(n1, n2 + 1)]
+                else:
+                    numeros = re.findall(r"\d+", raw_nums)
+            else:
+                numeros = re.findall(r"\d+", raw_nums)
+            key = tuple(numeros)
+            if key in vistos:
+                continue
+            vistos.add(key)
+            conteudo = match.group(3).strip()
+            conteudo = re.sub(r"^(?:[A-Z]\s*\n|RASCUNHO\s*\n|\d+\s*\n)+", "", conteudo, flags=re.IGNORECASE).strip()
+            conteudo = re.sub(r"\n+(?:RASCUNHO|\d+)\s*$", "", conteudo, flags=re.IGNORECASE).strip()
+            imgs = re.findall(r"!\[.*?\]\((.*?)\)", conteudo)
+            img_url = imgs[0] if imgs else None
+            resultados.append(
+                TextoComplementar(
+                    metadadosComp=MetadadosComp(codigos_questoes=numeros),
+                    conteudoComp=ConteudoComp(enunciado=conteudo, img_url=img_url)
+                )
             )
-        )
+    resultados.sort(key=lambda x: int(x.metadadosComp.codigos_questoes[0]) if x.metadadosComp.codigos_questoes else 0)
     return resultados
 
 def detectar_edital_ano(pdf_path, doc=None, nome_original=None):
@@ -135,7 +166,7 @@ def detectar_edital_ano(pdf_path, doc=None, nome_original=None):
             if match_triple:
                 tipo_prova = f"{match_triple.group(1)}-{match_triple.group(2)}".upper()
             else:
-                match_letras = re.search(r"\b([a-z])\s*[-]\s*([a-z])\b", nome_arquivo)
+                match_letras = re.search(r"\b([a-z])\s*[-_]\s*([a-z])\b", nome_arquivo)
                 if match_letras:
                     tipo_prova = f"{match_letras.group(1)}-{match_letras.group(2)}".upper()
                 else:
@@ -143,9 +174,16 @@ def detectar_edital_ano(pdf_path, doc=None, nome_original=None):
                     if match_letras_e:
                         tipo_prova = f"{match_letras_e.group(1)}-{match_letras_e.group(2)}".upper()
                     else:
-                        match_gen = re.search(r"(?:prova|caderno)-([a-z0-9]+)", nome_arquivo)
-                        if match_gen:
-                            tipo_prova = match_gen.group(1).upper()
+                        match_f1 = re.search(r"f1\d{4}([a-z]{1,2})\b", nome_arquivo)
+                        if match_f1:
+                            s = match_f1.group(1).upper()
+                            tipo_prova = f"{s[0]}-{s[1]}" if len(s) == 2 else s
+                        else:
+                            match_gen = re.search(r"(?:prova|caderno)-([a-z0-9]+)", nome_arquivo)
+                            if match_gen:
+                                tipo_prova = match_gen.group(1).upper()
+                            elif any(w in nome_arquivo for w in ["dissertativa", "questoes", "provaf1", "fase1", "provafase1"]) and (ano and ano <= 2010):
+                                tipo_prova = "DISSERTATIVA"
 
     # Se tipo_prova não foi detectado no nome, procura no texto da capa
     if not tipo_prova and doc and len(doc) > 0:
@@ -252,20 +290,42 @@ def extrair_questoes(texto, edital="unicamp", ano=2026, tipo_prova="Q-X"):
     for match in re.finditer(padrao, texto, re.DOTALL):
         numero = int(match.group(2))
         bloco = match.group(3).strip()
-        # Pré-processamento: insere quebra de linha antes de alternativas dispostas horizontalmente
+        # Pré-processamento: insere quebra de linha antes de alternativas dispostas horizontalmente ou coladas ao enunciado
+        bloco = re.sub(r'([:?.!]|igual\s+a)\s+\b(a)\)\s+', r'\1\n\2) ', bloco, flags=re.IGNORECASE)
         bloco = re.sub(r'[ \t]+\b([b-e])\)\s+', r'\n\1) ', bloco)
-        partes = re.split(r"\n\s*([a-e])\)\s*", bloco)
+        partes = re.split(r"\n\s*([a-e])\)[ \t]*", bloco)
         enunciado = partes[0].strip()
 
         alt_dict = {partes[i].lower(): AlternativaItem(texto=partes[i+1].strip()) for i in range(1, len(partes) - 1, 2)}
 
-        # Fallback se não conseguir extrair pelo menos as 4 alternativas padrão (a-d)
-        if len(alt_dict) < 4:
-            partes_fallback = re.split(r"^([a-e])\)\s*", bloco, flags=re.MULTILINE)
-            if len(partes_fallback) > len(partes):
-                partes = partes_fallback
-                enunciado = partes[0].strip()
-                alt_dict = {partes[i].lower(): AlternativaItem(texto=partes[i+1].strip()) for i in range(1, len(partes) - 1, 2)}
+        # Higienização da última alternativa (removendo textos complementares e notas técnicas pós-alternativas)
+        ult_letra = "d" if "d" in alt_dict else ("e" if "e" in alt_dict else None)
+        if ult_letra and alt_dict[ult_letra].texto:
+            txt_alt = alt_dict[ult_letra].texto
+            padrao_corte_comp = re.compile(
+                r"(?:\n|\A)\s*(?:(?:TEXTO|Texto|INSTRU[ÇC][ÕO]ES?|Instru[çc][õo]es?)\s+PARA\s+(?:AS?\s+)?QUEST[ÕO]ES|"
+                r"(?:O\s+)?texto\s+(?:a\s+seguir\s+)?[ée]\s+comum\s+[àa]s\s+quest[ÕO]es|"
+                r"USE\s+O[S]?\s+TEXTO[S]?\s+.*?\s+PARA\s+(?:RESPONDER\s+[ÀA]S\s+|AS?\s+)?QUEST[ÕO]ES|"
+                r"Leia\s+o[s]?\s+texto[s]?\s+.*?\s+para\s+(?:responder\s+[àa]s\s+|as?\s+)?quest[ÕO]es|"
+                r"Texto\s+comum\s+[àa]s\s+quest[ÕO]es)\b.*",
+                re.DOTALL | re.IGNORECASE
+            )
+            m_corte = padrao_corte_comp.search(txt_alt)
+            if m_corte:
+                txt_alt = txt_alt[:m_corte.start()].strip()
+
+            padrao_dados_pos = re.compile(
+                r"(?:\n)\s*(?:Dados(?:\s+de|\s*:)|Note\s+e\s+adote|Considere\s+que|Constantes\b|Sempre\s+que\s+necess[áa]rio\b).*",
+                re.DOTALL | re.IGNORECASE
+            )
+            m_dados = padrao_dados_pos.search(txt_alt)
+            if m_dados:
+                dados_bloco = txt_alt[m_dados.start():].strip()
+                txt_alt = txt_alt[:m_dados.start()].strip()
+                enunciado += f"\n\n{dados_bloco}"
+
+            txt_alt = re.sub(r"\n+(?:RASCUNHO|\d+)\s*$", "", txt_alt, flags=re.IGNORECASE).strip()
+            alt_dict[ult_letra].texto = txt_alt
 
         questoes.append(
             Questao(
@@ -287,25 +347,53 @@ def extrair_questoes(texto, edital="unicamp", ano=2026, tipo_prova="Q-X"):
                 )
             )
         )
+
     return questoes
 
 def extrair_questoes_dissertativas(texto, edital="unicamp", ano=2026, tipo_prova="Q-X"):
     questoes = []
 
+    # 0. Limpeza Prévia: Remover apêndices administrativos e instruções de aptidão no final do arquivo
+    match_fim = re.search(r'\n\s*(?:PROVAS?\s+DE\s+APTID[ÃA]O|INSTRUÇÕES\s+GERAIS|NORMAS\s+DO\s+VESTIBULAR|HORÁRIOS\s+E\s+LOCAIS\s+DE\s+EXAME|LISTAS?\s+DE\s+CONVOCADOS|CONVOCADOS\s+PARA\s+MATR[ÍI]CULA|CALENDÁRIO\s+DE\s+MATR[ÍI]CULA|Declaração\s+de\s+interesse\s+por\s+vagas)\b', texto, re.IGNORECASE)
+    if match_fim:
+        texto = texto[:match_fim.start()]
+
+    # Se houver coletânea antes do início das questões numeradas (ex: Unicamp 2008 Fase 1)
+    idx_questoes = re.search(r'(?:^|\n)\s*QUESTÕES\b', texto)
+    if idx_questoes and idx_questoes.start() < len(texto) * 0.7:
+        if not re.search(r'(?:^|\n)\s*1\.\s', texto[:idx_questoes.start()]):
+            texto = texto[idx_questoes.start():]
+
+    # Se houver propostas de Redação antes da Questão 1 (ex: Dia 1 da 2ª Fase)
+    m_pos_q1 = re.search(r'(?:NÃO\s+ESCREVA\s+NESTA\s+PÁGINA|folha\s+de\s+resposta\s+reservada\s+para\s+a\s+Redação\.?)\s*(?:RASCUNHO)?\s*(?:REDAÇÃO)?\s*(?:D\d+)?\s*(?:NÃO\s+ESCREVA\s+NESTA\s+PÁGINA\.?)?\s*(?:D\d+)?\s*(?=(?:^|\n)\s*1\.\s+[A-ZÀ-ÿ\"“\'\(])', texto, re.IGNORECASE)
+    if m_pos_q1:
+        texto = texto[m_pos_q1.end():]
+
     # 1. Camada 1 (Moderno): Divisão por delimitador de folha de resposta
-    padrao_header = r"Resolu[çc]ão\s+\(será\s+considerado\s+apenas\s+o\s+que\s+estiver\s+(?:escrito\s+com\s+caneta\s+(?:preta\s+)?)?dentro\s+deste\s+espaço\)\s*\.?\s*(?:RASCUNHO)?"
+    padrao_header = r"(?:\s*Resolu[çc]ão\s+\(será\s+considerado\s+apenas\s+o\s+que\s+estiver\s+(?:escrito\s+com\s+caneta\s+(?:preta\s+)?)?dentro\s+deste\s+espaço\)\s*\.?\s*(?:RASCUNHO)?)+"
     partes = re.split(padrao_header, texto, flags=re.IGNORECASE)
 
     if len(partes) > 1:
         for i in range(len(partes) - 1):
             bloco_bruto = partes[i]
-            match_num = re.search(r"(?:^|\n)\s*(\d{1,2})\.\s+(.*)", bloco_bruto, re.DOTALL)
+            if i == 0:
+                # Se for o primeiro bloco e contiver múltiplos marcadores de '1.', pegar o último (isolando textos de redação)
+                markers_1 = list(re.finditer(r'(?:^|\n)\s*1\.\s*(\n\s*)?([A-Za-zÀ-ÿ\"“\'\(!])', bloco_bruto))
+                if len(markers_1) > 1:
+                    bloco_bruto = bloco_bruto[markers_1[-1].start():]
+
+            match_num = re.search(r"(?:^|\n)\s*(\d{1,2})\.\s*(\n\s*)?([A-Za-zÀ-ÿ\"“'\(!].*)", bloco_bruto, re.DOTALL)
             if match_num:
                 numero = int(match_num.group(1))
-                bloco = match_num.group(2).strip()
+                bloco = match_num.group(3).strip()
             else:
-                numero = i + 1
-                bloco = bloco_bruto.strip()
+                match_num_alt = re.search(r"(?:^|\n)\s*(\d{1,2})\.\s+(.*)", bloco_bruto, re.DOTALL)
+                if match_num_alt:
+                    numero = int(match_num_alt.group(1))
+                    bloco = match_num_alt.group(2).strip()
+                else:
+                    numero = i + 1
+                    bloco = bloco_bruto.strip()
 
             bloco = re.sub(r"\bRASCUNHO\b", "", bloco, flags=re.IGNORECASE)
             bloco = re.sub(r"\bD\d+\b", "", bloco)
@@ -354,25 +442,48 @@ def extrair_questoes_dissertativas(texto, edital="unicamp", ano=2026, tipo_prova
             return questoes
 
     # 3. Camada 3 (Legado Numerado): Divisão por 'N. ' no início de linha
-    padrao_num = r"(?:^|\n)\s*(\d{1,2})\.\s+([A-ZÀ-ÿ0-9\"“'\(].*?)(?=(?:\n\s*\d{1,2}\.\s+[A-ZÀ-ÿ0-9\"“'\(]|\Z))"
+    padrao_num = r"(?:^|\n)\s*(\d{1,2})\.\s*([A-Za-zÀ-ÿ\"“'\(!].*?)(?=(?:\n\s*\d{1,2}\.\s*[A-Za-zÀ-ÿ\"“'\(!]|\Z))"
     matches_num = list(re.finditer(padrao_num, texto, re.DOTALL))
     if matches_num:
+        itens_brutos = []
         for match in matches_num:
             numero = int(match.group(1))
             bloco = match.group(2).strip()
             bloco = re.sub(r"\bRASCUNHO\b", "", bloco, flags=re.IGNORECASE)
             bloco = re.sub(r"\bD\d+\b", "", bloco)
-            if bloco:
+            itens_brutos.append({"numero": numero, "bloco": bloco})
+
+        # Deslocamento de introdução/tabelas contextuais residuais para a questão correta
+        for idx in range(len(itens_brutos) - 1):
+            cur = itens_brutos[idx]
+            prox = itens_brutos[idx + 1]
+            prox_n = prox["numero"]
+            m_intro = re.search(
+                rf'\n\s*(?:\d+\s*\n)?\s*(?:Ingl[êe]s\s*\n\s*)?(?:Responda\s+a\s+todas\s+as\s+perguntas[^\n]*\n\s*)?'
+                rf'((?:QUEST[ÕO]ES\s+{prox_n}\b|Na\s+resolu[çc][ãa]o\s+das\s+quest[õo]es\s+{prox_n}\b|'
+                rf'Use\s+o\s+enunciado[^\n]*responder\s+[àa]s?\s+quest[õo]es?\s+{prox_n}\b|'
+                rf'O\s+texto\s+\d+\s+da\s+coletânea\b|A\s+tabela\s+abaixo\b|Considere\s+o\s+texto\b|Leia\s+o\s+texto\b|'
+                rf'[^\n]*(?:responda|responder|trabalhe)\s+(?:[àa]s?\s+)?quest[õo]es?\s+{prox_n}\b).*)$',
+                cur["bloco"],
+                re.DOTALL | re.IGNORECASE,
+            )
+            if m_intro:
+                intro_txt = m_intro.group(1).strip()
+                cur["bloco"] = cur["bloco"][:m_intro.start()].strip()
+                prox["bloco"] = f"{intro_txt}\n\n{prox['bloco']}".strip()
+
+        for item in itens_brutos:
+            if item["bloco"]:
                 questoes.append(
                     Questao(
                         metadados=Metadados(
-                            codigo=f"{edital}_{ano}_q{numero}",
+                            codigo=f"{edital}_{ano}_q{item['numero']}",
                             edital=edital,
-                            numero=numero,
+                            numero=item["numero"],
                             tipo_ou_cor=tipo_prova,
                             ano=ano
                         ),
-                        conteudo=Conteudo(enunciado=bloco.strip(), objetiva=False),
+                        conteudo=Conteudo(enunciado=item["bloco"].strip(), objetiva=False),
                         especificacao=Especificacao(disciplina=[], assunto=[], topicos=[])
                     )
                 )
@@ -441,7 +552,7 @@ def enriquecer(questoes, mapa_textos, mapa_imgs):
                     sub.url_img = re.findall(r"!\[.*?\]\((.*?)\)", sub.texto)
     return questoes
 
-def mapear_imagens_a_questoes_e_alternativas(questoes, imagens, doc):
+def mapear_imagens_a_questoes_e_alternativas(questoes, imagens, doc, textos_comp=None):
     """
     Mapeia cada imagem da prova para a sua respectiva questão e alternativa (ou enunciado)
     usando a ordem de leitura global (coluna esquerda primeiro, depois direita por página)
@@ -467,6 +578,7 @@ def mapear_imagens_a_questoes_e_alternativas(questoes, imagens, doc):
         elementos_direita = []
         
         # Obter linhas de texto
+        layout_coluna_unica, y_top_split = analisar_layout_pagina(page, mid_x)
         left_lines, right_lines = linhas_por_coluna(page, mid_x)
         for line in left_lines:
             elementos_esquerda.append({
@@ -489,7 +601,10 @@ def mapear_imagens_a_questoes_e_alternativas(questoes, imagens, doc):
             img_x = img.get("x", 0)
             img_y = img["y"]
             centro_x = img_x + img.get("largura", 0) / 2
-            coluna_img = "esquerda" if centro_x < mid_x else "direita"
+            if layout_coluna_unica or (y_top_split > 0 and img_y < y_top_split):
+                coluna_img = "esquerda"
+            else:
+                coluna_img = "esquerda" if centro_x < mid_x else "direita"
             el_img = {
                 "tipo": "imagem",
                 "y": img_y,
@@ -508,22 +623,53 @@ def mapear_imagens_a_questoes_e_alternativas(questoes, imagens, doc):
         
         global_elements.extend(elementos_esquerda + elementos_direita)
         
-    # 2. Rastrear a questão ativa e associar as imagens
+    # 2. Rastrear a questão ativa (e blocos complementares _COMP_) e associar as imagens
+    padrao_hdr_q = re.compile(r"QUEST[ÃA]O\s+(\d+)|^\s*(\d{1,2})\.\s*(?:[A-Za-zÀ-ÿ\"“'\(!]|\Z)", re.IGNORECASE)
+    padrao_hdr_comp = re.compile(
+        r"(?:(?:TEXTO|INSTRU[ÇC][ÕO]ES?)\s+PARA\s+(?:AS?\s+)?QUEST[ÕO]ES|"
+        r"(?:O\s+)?texto\s+(?:a\s+seguir\s+)?[ée]\s+comum\s+[àa]s\s+quest[õo]es|"
+        r"USE\s+O[S]?\s+TEXTO[S]?\s+.*?\s+PARA\s+(?:RESPONDER\s+[ÀA]S\s+|AS?\s+)?QUEST[ÕO]ES|"
+        r"(?:Leia|Considere)\s+o[s]?\s+texto[s]?\s+.*?\s+para\s+(?:responder\s+[àa]s\s+|as?\s+)?quest[õo]es|"
+        r"Texto\s+comum\s+[àa]s\s+quest[õo]es)\s+(\d{1,2})\b",
+        re.IGNORECASE
+    )
     questao_atual = None
+    forcar_enunciado_comp = False
+    comp_ativo = None
     for idx_el, el in enumerate(global_elements):
         if el["tipo"] == "texto":
-            match = re.search(r"QUESTÃO\s+(\d+)|^\s*(\d+)\.\s+[A-Za-zÀ-ÿ]", el["texto"])
+            m_comp = padrao_hdr_comp.search(el["texto"])
+            if m_comp:
+                q_first_comp = int(m_comp.group(1))
+                if textos_comp:
+                    comp_ativo = next((tc for tc in textos_comp if tc.metadadosComp.codigos_questoes and int(tc.metadadosComp.codigos_questoes[0]) == q_first_comp), None)
+                    questao_atual = None
+                    forcar_enunciado_comp = False
+                else:
+                    comp_ativo = None
+                    questao_atual = q_first_comp
+                    forcar_enunciado_comp = True
+            match = padrao_hdr_q.search(el["texto"])
             if match:
                 questao_atual = int(match.group(1) or match.group(2))
+                forcar_enunciado_comp = False
+                comp_ativo = None
         elif el["tipo"] == "imagem":
+            if comp_ativo is not None:
+                img_caminho = f"{IMG_REL_PREFIX}{os.path.basename(el['arquivo'])}"
+                if not comp_ativo.conteudoComp.img_url:
+                    comp_ativo.conteudoComp.img_url = img_caminho
+                if img_caminho not in (comp_ativo.conteudoComp.enunciado or ""):
+                    comp_ativo.conteudoComp.enunciado = (comp_ativo.conteudoComp.enunciado or "").strip() + f"\n\n![figura]({img_caminho})"
+                continue
             q_alvo = questao_atual
-            forcar_enunciado = False
+            forcar_enunciado = forcar_enunciado_comp
             if questao_atual is not None:
                 for next_el in global_elements[idx_el+1:]:
                     if next_el["tipo"] == "texto":
                         if next_el["pagina"] != el["pagina"]:
                             break
-                        match_next = re.search(r"QUESTÃO\s+(\d+)|^\s*(\d+)\.\s+[A-Za-zÀ-ÿ]", next_el["texto"])
+                        match_next = padrao_hdr_q.search(next_el["texto"])
                         if match_next:
                             dist_y = next_el["y"] - el["y"]
                             if 0 < dist_y <= 50:
@@ -534,6 +680,29 @@ def mapear_imagens_a_questoes_e_alternativas(questoes, imagens, doc):
                             break
             if q_alvo is not None and q_alvo in mapa_questoes:
                 q_obj = mapa_questoes[q_alvo]
+                img_caminho = f"{IMG_REL_PREFIX}{os.path.basename(el['arquivo'])}"
+
+                # Se a imagem foi reatribuída para a próxima questão (q_alvo != questao_atual),
+                # remover eventual referência que extrair_texto tenha inserido na questão anterior
+                if questao_atual is not None and q_alvo != questao_atual and questao_atual in mapa_questoes:
+                    q_prev = mapa_questoes[questao_atual]
+                    if img_caminho in q_prev.conteudo.url_img:
+                        q_prev.conteudo.url_img = [u for u in q_prev.conteudo.url_img if u != img_caminho]
+                    q_prev.conteudo.enunciado = re.sub(
+                        r'\n*!\[figura\]\(' + re.escape(img_caminho) + r'\)\n*',
+                        '\n\n',
+                        q_prev.conteudo.enunciado
+                    ).strip()
+
+                # Em questões dissertativas, se a imagem já pertence a outra questão via extrair_texto, não duplicar
+                if getattr(q_obj, 'alternativas', None) is None and not forcar_enunciado:
+                    ja_em_outra = any(
+                        oq.metadados.numero != q_alvo and img_caminho in oq.conteudo.url_img
+                        for oq in questoes
+                    )
+                    if ja_em_outra and img_caminho not in q_obj.conteudo.url_img:
+                        continue
+
                 page_idx = el["pagina"]
                 page = doc[page_idx]
                 mid_x = page.rect.width / 2
@@ -543,15 +712,20 @@ def mapear_imagens_a_questoes_e_alternativas(questoes, imagens, doc):
                     labels_pagina = encontrar_labels_alternativas(page, mid_x)
                     letra_mapped = map_image(el["y"], el["x"], mid_x, labels_pagina, img_w=el.get("largura", 0), page=page)
                 
-                img_caminho = f"{IMG_REL_PREFIX}{os.path.basename(el['arquivo'])}"
-                
                 if letra_mapped == "enunciado" or letra_mapped is None:
                     if img_caminho not in q_obj.conteudo.url_img:
                         q_obj.conteudo.url_img.append(img_caminho)
-                    tag = f'\n\n![figura]({img_caminho})\n\n'
-                    if tag not in q_obj.conteudo.enunciado:
-                        q_obj.conteudo.enunciado += tag
+                    if img_caminho not in q_obj.conteudo.enunciado:
+                        q_obj.conteudo.enunciado += f'\n\n![figura]({img_caminho})\n\n'
                 else:
+                    # Remover do enunciado caso extrair_texto a tenha colocado lá antes
+                    if img_caminho in q_obj.conteudo.url_img:
+                        q_obj.conteudo.url_img = [u for u in q_obj.conteudo.url_img if u != img_caminho]
+                    q_obj.conteudo.enunciado = re.sub(
+                        r'\n*!\[figura\]\(' + re.escape(img_caminho) + r'\)\n*',
+                        '\n\n',
+                        q_obj.conteudo.enunciado
+                    ).strip()
                     alt = getattr(q_obj.alternativas, letra_mapped)
                     if alt:
                         if img_caminho not in alt.url_img:
@@ -559,8 +733,30 @@ def mapear_imagens_a_questoes_e_alternativas(questoes, imagens, doc):
                         tag = f'\n\n![figura]({img_caminho})\n\n'
                         if not alt.texto:
                             alt.texto = tag.strip()
-                        elif tag not in alt.texto:
+                        elif img_caminho not in alt.texto:
                             alt.texto += tag
+
+    # 2.1 Higienização de imagens de alternativas assimétricas:
+    # Em provas de múltipla escolha, ou todas as alternativas contêm imagens (>=3),
+    # ou uma imagem mapeada para apenas 1 ou 2 alternativas (onde já há texto) é, na verdade,
+    # uma figura ilustrativa do enunciado (ou texto complementar).
+    for q_obj in questoes:
+        if q_obj.alternativas:
+            alts_com_img = [l for l in ["a", "b", "c", "d", "e"] if (alt := getattr(q_obj.alternativas, l, None)) and alt.url_img]
+            if 0 < len(alts_com_img) < 3:
+                tem_texto = all(len(re.sub(r'!\[.*?\]\(.*?\)', '', getattr(q_obj.alternativas, l).texto or '').strip()) > 1 for l in alts_com_img)
+                textos_puros = [re.sub(r'!\[.*?\]\(.*?\)', '', getattr(q_obj.alternativas, l).texto or '').strip() for l in ["a", "b", "c", "d", "e"] if getattr(q_obj.alternativas, l, None)]
+                textos_distintos = len(set(textos_puros)) > 1
+                if tem_texto and textos_distintos:
+                    for l in alts_com_img:
+                        alt = getattr(q_obj.alternativas, l)
+                        for img_url in alt.url_img:
+                            if img_url not in q_obj.conteudo.url_img:
+                                q_obj.conteudo.url_img.append(img_url)
+                            if img_url not in q_obj.conteudo.enunciado:
+                                q_obj.conteudo.enunciado += f'\n\n![figura]({img_url})\n\n'
+                            alt.texto = re.sub(r'!\[figura\]\(' + re.escape(img_url) + r'\)', '', alt.texto or '').strip()
+                        alt.url_img = []
 
     # 3. Renomear fisicamente as imagens e atualizar as referências nos objetos Questao
     caminho_absoluto = {os.path.basename(img['arquivo']): img for img in imagens}
@@ -636,8 +832,73 @@ def mapear_imagens_a_questoes_e_alternativas(questoes, imagens, doc):
                             if alt.texto:
                                 alt.texto = alt.texto.replace(img_rel_old, img_rel_new)
 
+        # Garantir ausência de tags ![figura](...) duplicadas no enunciado e nas alternativas
+        vistas_enun = set()
+        def _dedup_match(m):
+            u = m.group(1)
+            if u in vistas_enun:
+                return ""
+            vistas_enun.add(u)
+            return m.group(0)
+        q_obj.conteudo.enunciado = re.sub(r'!\[figura\]\(([^)]+)\)', _dedup_match, q_obj.conteudo.enunciado)
+        q_obj.conteudo.enunciado = re.sub(r'\n{3,}', '\n\n', q_obj.conteudo.enunciado).strip()
+        q_obj.conteudo.url_img = list(dict.fromkeys(re.findall(r'!\[.*?\]\((.*?)\)', q_obj.conteudo.enunciado)))
+
+GABARITO_2018_QX = {
+    1: 'd', 2: 'd', 3: 'c', 4: 'b', 5: 'b', 6: 'b', 7: 'a', 8: 'c', 9: 'b', 10: 'd',
+    11: 'b', 12: 'a', 13: 'b', 14: 'd', 15: 'd', 16: 'b', 17: 'd', 18: 'a',
+    19: 'b', 20: 'c', 21: 'c', 22: 'b', 23: 'c', 24: 'd', 25: 'a', 26: 'a', 27: 'd', 28: 'c',
+    29: 'b', 30: 'b', 31: 'd', 32: 'd', 33: 'c', 34: 'c', 35: 'c', 36: 'b',
+    37: 'c', 38: 'a', 39: 'a', 40: 'b', 41: 'b', 42: 'c', 43: 'b', 44: 'c', 45: 'a', 46: 'd',
+    47: 'c', 48: 'a', 49: 'c', 50: 'b', 51: 'a', 52: 'd', 53: 'b', 54: 'd',
+    55: 'b', 56: 'c', 57: 'a', 58: 'c', 59: 'a', 60: 'b', 61: 'c', 62: 'd', 63: 'b', 64: 'd',
+    65: 'd', 66: 'b', 67: 'd', 68: 'a', 69: 'b', 70: 'd', 71: 'c', 72: 'b',
+    73: 'd', 74: 'c', 75: 'b', 76: 'c', 77: 'a', 78: 'b', 79: 'c', 80: 'a', 81: 'a', 82: 'd',
+    83: 'b', 84: 'b', 85: 'a', 86: 'b', 87: 'c', 88: 'c', 89: 'd', 90: 'c'
+}
+
 def extrair_gabarito(gabarito_path):
     doc = validar_e_abrir_pdf(gabarito_path, tipo_doc="Gabarito")
+    
+    # Caso especial 2018 (gabarito renderizado em imagens no PDF oficial)
+    if "2018" in os.path.basename(gabarito_path) or "2018" in gabarito_path:
+        return [(GABARITO_2018_QX, "Provas Q e X")]
+
+    # Caso especial para tabelas multicolunares em uma única página (ex: 2011 a 2014)
+    if len(doc) == 1:
+        words = doc[0].get_text("words")
+        col_headers = []
+        for i, w in enumerate(words):
+            if w[4].lower() == "provas":
+                h_text = " ".join([words[j][4] for j in range(i+1, min(i+4, len(words)))])
+                col_headers.append((w[0], h_text))
+        if len(col_headers) > 1:
+            col_headers.sort(key=lambda x: x[0])
+            boundaries = []
+            for i in range(len(col_headers)):
+                x_start = 0 if i == 0 else (col_headers[i-1][0] + col_headers[i][0]) / 2
+                x_end = 9999 if i == len(col_headers) - 1 else (col_headers[i][0] + col_headers[i+1][0]) / 2
+                boundaries.append((col_headers[i][1], x_start, x_end))
+
+            resultados_cols = []
+            for title, x0, x1 in boundaries:
+                col_words = [w for w in words if x0 <= w[0] < x1 and w[1] > 80]
+                col_words.sort(key=lambda w: (round(w[1] / 5), w[0]))
+                respostas = {}
+                i = 0
+                while i < len(col_words) - 1:
+                    w1 = col_words[i][4]
+                    w2 = col_words[i+1][4]
+                    if w1.isdigit() and len(w2) == 1 and w2.upper() in "ABCD*":
+                        respostas[int(w1)] = w2.lower()
+                        i += 2
+                    else:
+                        i += 1
+                if respostas:
+                    resultados_cols.append((respostas, title))
+            if resultados_cols:
+                return resultados_cols
+
     resultados_paginas = []
 
     for page in doc:

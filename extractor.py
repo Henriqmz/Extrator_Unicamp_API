@@ -1,7 +1,7 @@
 import fitz
 import os
 import re
-from PIL import Image
+from PIL import Image, ImageStat
 
 def drawing_eh_texto(page, rect, threshold=5.0):
     """Retorna True se o drawing contém majoritariamente texto selecionável."""
@@ -12,9 +12,68 @@ def drawing_eh_texto(page, rect, threshold=5.0):
     if area <= 0:
         return False
     densidade = len(texto) / area * 1000
+    try:
+        n_drawings = sum(1 + len(d.get("items", [])) // 3 for d in page.get_drawings() if d["rect"].intersects(rect))
+        if n_drawings >= 10:
+            threshold = max(threshold, 12.0)
+        elif n_drawings >= 5:
+            threshold = max(threshold, 12.0)
+    except Exception:
+        pass
     return densidade > threshold
 
 IMG_REL_PREFIX = "./imgs/"
+
+def analisar_layout_pagina(page, mid_x):
+    """
+    Analisa a estrutura colunar da página e retorna (layout_coluna_unica, y_top_split).
+    y_top_split > 0 indica que o topo da página (y < y_top_split) possui uma questão
+    em largura total seguida por questões em duas colunas abaixo.
+    """
+    d = page.get_text("dict")
+    total_linhas = 0
+    linhas_cruzam = 0
+    cruzam_ys = []
+    headers_left = []
+    headers_right = []
+    for b in d["blocks"]:
+        if b["type"] == 0:  # Texto
+            for line in b["lines"]:
+                line_text = "".join(span["text"] for span in line["spans"])
+                if not line_text.strip():
+                    continue
+                total_linhas += 1
+                x0, y0, x1, y1 = line["bbox"]
+                if x0 < mid_x - 40 and x1 > mid_x + 40:
+                    linhas_cruzam += 1
+                    cruzam_ys.append(y0)
+                if re.search(r"QUEST[ÃA]O\s+\d+|^\s*\d{1,2}\.\s*(?:[A-Za-zÀ-ÿ\"“'\(!]|\Z)", line_text, re.IGNORECASE):
+                    if x0 < mid_x - 15:
+                        headers_left.append(y0)
+                    else:
+                        headers_right.append(y0)
+
+    pct_cruzam = (linhas_cruzam / total_linhas * 100) if total_linhas > 0 else 0
+    tem_questoes_paralelas = any(abs(ly - ry) < 150.0 for ly in headers_left for ry in headers_right)
+    txt_page_low = page.get_text("text").lower()
+    eh_dissertativa = (
+        ("resolução (será" in txt_page_low)
+        or ("resolucao (sera" in txt_page_low)
+        or ("resolução" in txt_page_low and ("dentro" in txt_page_low or "consi" in txt_page_low or "rascunho" in txt_page_low))
+        or ("resolucao" in txt_page_low and ("dentro" in txt_page_low or "consi" in txt_page_low or "rascunho" in txt_page_low))
+    )
+    if eh_dissertativa:
+        return True, 0.0
+    layout_coluna_unica = ((pct_cruzam > 12.0) or (linhas_cruzam >= 1 and not headers_right)) and not tem_questoes_paralelas
+
+    y_top_split = 0.0
+    if not layout_coluna_unica and cruzam_ys and headers_right:
+        min_hr = min(headers_right)
+        cruzam_acima = [y for y in cruzam_ys if y < min_hr - 15]
+        if cruzam_acima and any(hl < min_hr - 80 for hl in headers_left):
+            y_top_split = min_hr - 8.0
+
+    return layout_coluna_unica, y_top_split
 
 def linhas_por_coluna(page, mid_x):
     """
@@ -27,24 +86,7 @@ def linhas_por_coluna(page, mid_x):
     """
     import re
     d = page.get_text("dict")
-    
-    # 1. Detectar se a página usa layout de coluna única
-    total_linhas = 0
-    linhas_cruzam = 0
-    for b in d["blocks"]:
-        if b["type"] == 0:  # Texto
-            for line in b["lines"]:
-                line_text = "".join(span["text"] for span in line["spans"])
-                if not line_text.strip():
-                    continue
-                total_linhas += 1
-                x0, y0, x1, y1 = line["bbox"]
-                if x0 < mid_x - 40 and x1 > mid_x + 40:
-                    linhas_cruzam += 1
-                    
-    pct_cruzam = (linhas_cruzam / total_linhas * 100) if total_linhas > 0 else 0
-    # Se mais de 12% das linhas cruzam o meio, consideramos layout de coluna única
-    layout_coluna_unica = pct_cruzam > 12.0
+    layout_coluna_unica, y_top_split = analisar_layout_pagina(page, mid_x)
 
     raw_lines = {"esquerda": [], "direita": []}
     for b in d["blocks"]:
@@ -56,14 +98,26 @@ def linhas_por_coluna(page, mid_x):
                 x0, y0, x1, y1 = line["bbox"]
                 if y0 > page.rect.height * 0.95 and re.match(r"^\d+$", line_text.strip()):
                     continue
-                if layout_coluna_unica:
+                if layout_coluna_unica or (y_top_split > 0 and y0 < y_top_split):
                     col = "esquerda"
                 else:
-                    centro_x = (x0 + x1) / 2
-                    col = "esquerda" if centro_x < mid_x else "direita"
+                    if x0 < mid_x - 40 and x1 > mid_x + 40:
+                        col = "esquerda"
+                    else:
+                        centro_x = (x0 + x1) / 2
+                        col = "esquerda" if centro_x < mid_x else "direita"
+
+                total_chars = sum(len(s['text'].strip()) for s in line['spans'])
+                if total_chars > 0:
+                    base_y = sum(s['origin'][1] * len(s['text'].strip()) for s in line['spans']) / total_chars
+                elif line['spans'] and 'origin' in line['spans'][0]:
+                    base_y = line['spans'][0]['origin'][1]
+                else:
+                    base_y = y0
+
                 raw_lines[col].append({
                     "texto": line_text,
-                    "y": y0,
+                    "y": base_y,
                     "x": x0,
                     "bbox": line["bbox"]
                 })
@@ -75,7 +129,7 @@ def linhas_por_coluna(page, mid_x):
             continue
         lines.sort(key=lambda x: x["y"])
         
-        # Agrupar linhas com Y muito próximo (< 6.0px)
+        # Agrupar linhas com Y muito próximo (< 4.0px na linha de base)
         grouped = []
         for l in lines:
             if not grouped:
@@ -83,7 +137,7 @@ def linhas_por_coluna(page, mid_x):
             else:
                 ultimo_grupo = grouped[-1]
                 media_y = sum(item["y"] for item in ultimo_grupo) / len(ultimo_grupo)
-                if abs(l["y"] - media_y) < 6.0:
+                if abs(l["y"] - media_y) < 4.0:
                     ultimo_grupo.append(l)
                 else:
                     grouped.append([l])
@@ -102,13 +156,20 @@ def linhas_por_coluna(page, mid_x):
                 
                 if ultimo_x1 is not None and x0 - ultimo_x1 > 15.0:
                     texto_completo += "\n" + txt
+                elif ultimo_x1 is not None and x0 <= ultimo_x1 + 1.5:
+                    tc_r = texto_completo.rstrip()
+                    txt_l = txt.lstrip()
+                    if x0 < ultimo_x1 - 0.1 and tc_r and txt_l and tc_r[-1] == txt_l[0]:
+                        texto_completo = tc_r + txt_l[1:]
+                    else:
+                        texto_completo += txt
                 else:
                     if txt.startswith("\t") or txt.startswith(" ") or texto_completo.endswith("\t") or texto_completo.endswith(" "):
                         texto_completo += txt
                     else:
                         texto_completo += " " + txt if texto_completo else txt
                 
-                ultimo_x1 = x1
+                ultimo_x1 = max(ultimo_x1, x1) if ultimo_x1 is not None else x1
                 min_x0 = min(min_x0, x0)
                 min_y0 = min(min_y0, item["bbox"][1])
                 max_x1 = max(max_x1, x1)
@@ -142,6 +203,10 @@ def encontrar_labels_alternativas(page, mid_x):
                     centro_x = (x0 + x1) / 2
                     col = "esquerda" if centro_x < mid_x else "direita"
                     labels[col].append((x0, y0, letra))
+    todas_letras = {letra for col in labels for _, _, letra in labels[col]}
+    txt_page_low = page.get_text("text").lower()
+    if not {"a", "b", "c", "d"}.issubset(todas_letras) or "resolução (será considerado" in txt_page_low or "resolucao (sera considerado" in txt_page_low:
+        return {"esquerda": [], "direita": []}
     for col in labels:
         labels[col].sort(key=lambda x: (x[1], x[0]))
     return labels
@@ -170,13 +235,13 @@ def map_image(img_y, img_x, mid_x, labels, img_w=None, page=None):
     if y_a is None:
         y_a = candidates[0][1]
         
-    if img_y < y_a - 20:
+    if img_y < y_a - 50:
         return "enunciado"
         
-    # Filtrar candidatos que estão dentro do limite vertical aceitável (entre ly-20 e ly+150)
+    # Filtrar candidatos que estão dentro do limite vertical aceitável (entre ly-50 e ly+150)
     valid_candidates = []
     for lx, ly, letra in candidates:
-        if ly - 20 <= img_y <= ly + 150:
+        if ly - 50 <= img_y <= ly + 150:
             # Restrição 2: se houver texto indicando nova questão ou texto comum entre a alternativa e a imagem, ignorar
             if page is not None:
                 rect_entre = fitz.Rect(min(lx, img_x), min(ly, img_y), max(lx, img_x) + 200, max(ly, img_y))
@@ -195,10 +260,11 @@ def map_image(img_y, img_x, mid_x, labels, img_w=None, page=None):
 
 def detectar_padrao_alternativas(elementos, mid_x, labels=None, page=None):
     """
-    Detecta se há imagens que parecem alternativas (3+ de tamanhos semelhantes
-    dispostas na mesma coluna e abaixo do início das alternativas). Retorna os índices desses elementos.
+    Detecta se há imagens que parecem alternativas (3+ associadas a letras de alternativas
+    ou de tamanhos semelhantes na mesma coluna). Retorna os índices desses elementos.
     """
     por_coluna = {"E": [], "D": []}
+    mapeados_por_letra = []
     for i, el in enumerate(elementos):
         if el["tipo"] != "raster":
             continue
@@ -207,13 +273,18 @@ def detectar_padrao_alternativas(elementos, mid_x, labels=None, page=None):
         col = "E" if centro < mid_x else "D"
         
         if labels is not None:
-            letra_mapped = map_image(rect.y0, centro, mid_x, labels, img_w=rect.width, page=page)
+            letra_mapped = map_image(rect.y0, rect.x0, mid_x, labels, img_w=rect.width, page=page)
             if letra_mapped == "enunciado" or letra_mapped is None:
                 continue
+            mapeados_por_letra.append((i, letra_mapped))
             
         por_coluna[col].append((i, el))
         
     indices_individuais = set()
+    if len(set(l for _, l in mapeados_por_letra)) >= 3:
+        for idx, _ in mapeados_por_letra:
+            indices_individuais.add(idx)
+
     for col, items in por_coluna.items():
         for i, el in items:
             similar_group = []
@@ -320,6 +391,7 @@ def extrair_texto(paginas, imagens=None):
         elementos_esquerda = []
         elementos_direita = []
 
+        layout_coluna_unica, y_top_split = analisar_layout_pagina(page, mid_x)
         left_lines, right_lines = linhas_por_coluna(page, mid_x)
         for line in left_lines:
             elementos_esquerda.append({
@@ -341,22 +413,34 @@ def extrair_texto(paginas, imagens=None):
             img_y = img["y"]
             img_w = img.get("largura", 0)
             centro_x = img_x + img_w / 2
-            coluna_img = "esquerda" if centro_x < mid_x else "direita"
+            if layout_coluna_unica or (y_top_split > 0 and img_y < y_top_split):
+                coluna_img = "esquerda"
+            else:
+                coluna_img = "esquerda" if centro_x < mid_x else "direita"
             
             # P2: se a imagem está mapeada para uma alternativa, omitimos a inserção no texto do enunciado
             letra_mapped = map_image(img_y, img_x, mid_x, labels_pagina, img_w=img_w, page=page)
             if letra_mapped is not None and letra_mapped != "enunciado":
                 continue
 
+            target_els = elementos_esquerda if coluna_img == "esquerda" else elementos_direita
+            adj_y = img_y
+            for el_t in target_els:
+                if el_t["tipo"] == "texto" and re.search(r"QUEST[ÃA]O\s+\d+|^\s*\d{1,2}\.\s*(?:[A-Za-zÀ-ÿ\"“'\(!]|\Z)", el_t["conteudo"], re.IGNORECASE):
+                    if el_t["y"] - 30.0 <= adj_y <= el_t["y"] + 2.0:
+                        adj_y = el_t["y"] + 1.0
+                        break
+            for el_t in target_els:
+                if el_t["tipo"] == "texto" and ("resolução (será considerado" in el_t["conteudo"].lower() or "resolucao (sera considerado" in el_t["conteudo"].lower()):
+                    if adj_y >= el_t["y"] - 5.0:
+                        adj_y = el_t["y"] - 1.0
+                    break
             el_img = {
                 "tipo": "imagem",
-                "y": img_y,
+                "y": adj_y,
                 "conteudo": f'\n\n![figura]({IMG_REL_PREFIX}{os.path.basename(img["arquivo"])})\n\n'
             }
-            if coluna_img == "esquerda":
-                elementos_esquerda.append(el_img)
-            else:
-                elementos_direita.append(el_img)
+            target_els.append(el_img)
 
         elementos_esquerda.sort(key=lambda x: x["y"])
         elementos_direita.sort(key=lambda x: x["y"])
@@ -410,21 +494,42 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
     imagens = []
 
     for page_index, page in enumerate(doc):
-        if page_index < 2:
+        if page_index == 0 or (page_index == 1 and len(doc) > 6):
             continue
+        page_raw_txt = page.get_text("text").strip()
+        if len(page_raw_txt) < 35:
+            continue
+        page_raw_low = page_raw_txt.lower()
+        if ("resolução (será" not in page_raw_low
+                and "resolucao (sera" not in page_raw_low
+                and not re.search(r"quest[ãa]o\s+\d+", page_raw_low)):
+            if any(re.match(r"^\s*(?:prova\s+de\s+)?reda[çc][ãa]o\b", ln.strip(), re.IGNORECASE) for ln in page_raw_txt.splitlines()):
+                continue
         page_height = page.rect.height
         margin_top = page_height * 0.1
         margin_bottom = page_height * 0.9
+        mid_x = page.rect.width / 2
+        layout_coluna_unica, _ = analisar_layout_pagina(page, mid_x)
 
-        # Coletar posições Y inferiores dos cabeçalhos de questão na página
+        # Coletar posições Y inferiores dos cabeçalhos de questão na página e faixas de cabeçalho "Resolução" (2ª fase)
         headers_y1 = []
+        res_y_ranges = []
         d_page = page.get_text("dict")
         for b_hdr in d_page["blocks"]:
             if b_hdr["type"] == 0:
                 for line_hdr in b_hdr["lines"]:
                     t_hdr = "".join(s["text"] for s in line_hdr["spans"]).strip()
-                    if re.search(r"QUESTÃO\s+\d+|^\s*\d+\.\s+[A-Za-zÀ-ÿ]", t_hdr, re.IGNORECASE):
+                    t_hdr_low = t_hdr.lower()
+                    if "resolução" in t_hdr_low or "resolucao" in t_hdr_low:
+                        res_y_ranges.append((line_hdr["bbox"][1], line_hdr["bbox"][3]))
+                    if any(w in t_hdr_low for w in ("rascunho", "rascu", "cunho")) and line_hdr["bbox"][1] > page_height * 0.75:
+                        margin_bottom = min(margin_bottom, line_hdr["bbox"][1] - 45)
+                    if re.search(r"QUEST[ÃA]O\s+\d+|^\s*\d{1,2}\.\s*(?:[A-Za-zÀ-ÿ\"“'\(!]|\Z)", t_hdr, re.IGNORECASE):
                         headers_y1.append(line_hdr["bbox"][3])
+        if res_y_ranges:
+            margin_bottom = min(margin_bottom, page_height * 0.86)
+        if not headers_y1 and not res_y_ranges and "quest" not in page_raw_low:
+            continue
 
         # 1. Coleta e agrupamento preliminar de desenhos vetoriais (threshold 30px)
         drawings = page.get_drawings()
@@ -435,12 +540,26 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
             r = d["rect"]
             if r.is_empty:
                 continue
-            if r.y1 <= margin_top or r.y0 >= margin_bottom:
+            if r.y1 <= margin_top or (r.y0 < page_height * 0.095 and r.y1 < page_height * 0.14) or r.y0 >= margin_bottom:
                 continue
+            # Ignorar faixas verticais estreitas de margem e linhas divisórias de página/coluna
+            if r.x0 > page.rect.width - 45 and r.width < 25:
+                continue
+            if (r.width < 3 and r.height > 220) or (r.height < 3 and r.width > 220):
+                continue
+            # Ignorar a moldura externa da caixa de Resolução e a tarja horizontal do título Resolução
+            if res_y_ranges:
+                min_ry0 = min(ry0 for ry0, _ in res_y_ranges)
+                if r.width > 400 and (r.height > 180 or r.height < 35) and r.y0 >= min_ry0 - 15:
+                    continue
+                if r.y0 >= min_ry0 - 15 and (r.x1 < 60 or r.x0 > page.rect.width - 60 or r.y0 > page_height * 0.84):
+                    continue
+                if any(r.y0 <= ry1 + 6 and r.y1 >= ry0 - 6 and r.height < 35 for ry0, ry1 in res_y_ranges):
+                    continue
 
             # Ignorar tarja cinza do cabeçalho da questão
             txt_r = page.get_text("text", clip=r).strip()
-            if "QUESTÃO" in txt_r.upper() or re.search(r"QUESTÃO\s+\d+|^\s*\d+\.\s+[A-Za-zÀ-ÿ]", txt_r, re.IGNORECASE):
+            if "QUESTÃO" in txt_r.upper() or re.search(r"QUEST[ÃA]O\s+\d+|^\s*\d+\.\s+[A-Za-zÀ-ÿ]", txt_r, re.IGNORECASE):
                 continue
 
             # Detectar linhas de fração matemáticas (linhas horizontais finas)
@@ -448,7 +567,7 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
                 frac_lines.append(r)
                 continue
 
-            if r.width < 5 or r.height < 5:
+            if r.width < 4 and r.height < 4:
                 continue
             rects_vetoriais.append(r)
 
@@ -480,6 +599,8 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
             for r in rects_vetoriais:
                 to_merge = []
                 for m in grouped_drawings:
+                    if not layout_coluna_unica and not mesma_coluna(m, r, mid_x):
+                        continue
                     expanded = fitz.Rect(m.x0 - 30, m.y0 - 30, m.x1 + 30, m.y1 + 30)
                     if expanded.intersects(r):
                         to_merge.append(m)
@@ -492,12 +613,27 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
                 else:
                     grouped_drawings.append(fitz.Rect(r))
 
+        # Filtrar drawings válidos antes de checar sobreposição com imagens raster
+        valid_drawings = []
+        for m in grouped_drawings:
+            if res_y_ranges:
+                min_ry0 = min(ry0 for ry0, _ in res_y_ranges)
+                if m.width > 420 and m.height > 200 and m.y0 >= min_ry0 - 15:
+                    continue
+            if m.width >= 25 and m.height >= 25:
+                eh_formula = any(m.intersects(fr) for fr in formula_rects)
+                if not eh_formula and drawing_eh_texto(page, m):
+                    continue
+                valid_drawings.append(m)
+
         # 2. Coleta de elementos visuais candidatos
         elementos_visuais = []
         imgs_na_pagina = page.get_images(full=True)
+        seen_raster_rects = set()
 
         for i, img in enumerate(imgs_na_pagina):
             xref = img[0]
+            smask = img[1] if len(img) > 1 else 0
             try:
                 base = doc.extract_image(xref)
                 if base and (base.get("width", 0) < 10 or base.get("height", 0) < 10):
@@ -511,36 +647,44 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
             for r in rects:
                 if r.y1 <= margin_top or r.y0 >= margin_bottom:
                     continue
+                if r.x0 > page.rect.width - 45 and r.width < 25:
+                    continue
+                if res_y_ranges and any(r.y0 <= ry1 + 6 and r.y1 >= ry0 - 6 and r.height < 35 for ry0, ry1 in res_y_ranges):
+                    continue
+                txt_clip_r = page.get_text("text", clip=r).strip().lower()
+                if any(w in txt_clip_r for w in ("rascunho", "rascu", "resolução (será", "resolucao (sera")):
+                    continue
+                r_key = (round(r.x0, 1), round(r.y0, 1), round(r.x1, 1), round(r.y1, 1))
+                if r_key in seen_raster_rects:
+                    continue
+                seen_raster_rects.add(r_key)
+
                 sobrepoe_desenho = False
-                for m in grouped_drawings:
-                    if m.width >= 25 and m.height >= 25:
-                        intersection = r & m
-                        if not intersection.is_empty:
-                            overlap_ratio = intersection.get_area() / r.get_area()
-                            if overlap_ratio > 0.85:
-                                sobrepoe_desenho = True
-                                break
+                for m in valid_drawings:
+                    intersection = r & m
+                    if not intersection.is_empty:
+                        overlap_ratio = intersection.get_area() / r.get_area()
+                        if overlap_ratio > 0.85:
+                            sobrepoe_desenho = True
+                            break
                 if sobrepoe_desenho:
                     continue
                 elementos_visuais.append({
                     "rect": r,
                     "tipo": "raster",
                     "xref": xref,
-                    "idx": i,
+                    "smask": smask,
+                    "idx": len(elementos_visuais),
                     "idx_orig": len(elementos_visuais)
                 })
 
-        for idx, m in enumerate(grouped_drawings):
-            if m.width >= 25 and m.height >= 25:
-                eh_formula = any(m.intersects(fr) for fr in formula_rects)
-                if not eh_formula and drawing_eh_texto(page, m):
-                    continue  # Pular drawings que são texto
-                elementos_visuais.append({
-                    "rect": m,
-                    "tipo": "drawing",
-                    "idx": idx,
-                    "idx_orig": len(elementos_visuais)
-                })
+        for idx, m in enumerate(valid_drawings):
+            elementos_visuais.append({
+                "rect": m,
+                "tipo": "drawing",
+                "idx": idx,
+                "idx_orig": len(elementos_visuais)
+            })
 
         # 3. Agrupamento por proximidade (threshold 40px), respeitando colunas
         mid_x = page.rect.width / 2
@@ -561,7 +705,7 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
 
                 proximo = False
                 for g_el in g:
-                    if not mesma_coluna(g_el["rect"], el["rect"], mid_x):
+                    if not layout_coluna_unica and not mesma_coluna(g_el["rect"], el["rect"], mid_x):
                         continue
                     r_expandido = fitz.Rect(
                         g_el["rect"].x0 - 40,
@@ -590,7 +734,7 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
                 union_rect = fitz.Rect(g[0]["rect"])
                 for el in g[1:]:
                     union_rect = union_rect | el["rect"]
-                if union_rect.width > page.rect.width * 0.6:
+                if not layout_coluna_unica and union_rect.width > page.rect.width * 0.6:
                     # Desfazer grupo
                     for el in g:
                         elementos_para_processar.append([el])
@@ -603,6 +747,11 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
         group_idx = 0
         for g in elementos_para_processar:
             if not g:
+                continue
+            u_chk = fitz.Rect(g[0]["rect"])
+            for el_c in g[1:]:
+                u_chk |= el_c["rect"]
+            if u_chk.width < 15 or u_chk.height < 12 or (u_chk.width > 200 and u_chk.height < 25) or (res_y_ranges and u_chk.width > 420 and u_chk.height > 200 and u_chk.y0 >= min(ry0 for ry0, _ in res_y_ranges) - 15):
                 continue
             if len(g) >= 2:
                 union_rect = fitz.Rect(g[0]["rect"])
@@ -641,10 +790,48 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
             else:
                 el = g[0]
                 if el["tipo"] == "raster":
-                    base = doc.extract_image(el["xref"])
-                    nome_temp = gerar_nome(output_dir, prefixo, page_index, "img", el["idx"], base["ext"])
-                    with open(nome_temp, "wb") as f:
-                        f.write(base["image"])
+                    usar_pixmap = el.get("smask", 0) > 0
+                    base = None
+                    if not usar_pixmap:
+                        try:
+                            base = doc.extract_image(el["xref"])
+                            if not base or "image" not in base:
+                                usar_pixmap = True
+                            else:
+                                import io
+                                with Image.open(io.BytesIO(base["image"])) as im_chk:
+                                    if im_chk.mode in ("RGBA", "LA") or "transparency" in im_chk.info:
+                                        usar_pixmap = True
+                                    else:
+                                        gray_chk = im_chk.convert("L")
+                                        extrema = gray_chk.getextrema()
+                                        st_chk = ImageStat.Stat(gray_chk)
+                                        if extrema[1] == 0 or (extrema[1] - extrema[0] <= 10) or st_chk.mean[0] < 35.0 or st_chk.stddev[0] < 8.0:
+                                            usar_pixmap = True
+                        except Exception:
+                            usar_pixmap = True
+
+                    if usar_pixmap:
+                        nome_temp = gerar_nome(output_dir, prefixo, page_index, "img", el["idx"], "png")
+                        pix = page.get_pixmap(clip=el["rect"], matrix=fitz.Matrix(2, 2), alpha=False)
+                        if pix.width <= 0 or pix.height <= 0:
+                            continue
+                        pix.save(nome_temp)
+                        try:
+                            with Image.open(nome_temp) as im_pix:
+                                gray_p = im_pix.convert("L")
+                                ex_p = gray_p.getextrema()
+                                st_p = ImageStat.Stat(gray_p)
+                                if (ex_p[1] - ex_p[0] <= 10) or st_p.stddev[0] < 5.0:
+                                    os.remove(nome_temp)
+                                    continue
+                        except Exception:
+                            pass
+                    else:
+                        nome_temp = gerar_nome(output_dir, prefixo, page_index, "img", el["idx"], base["ext"])
+                        with open(nome_temp, "wb") as f:
+                            f.write(base["image"])
+
                     nome_webp = converter_para_webp(nome_temp)
                     imagens.append({
                         "pagina": page_index,
