@@ -13,7 +13,11 @@ def drawing_eh_texto(page, rect, threshold=5.0):
         return False
     densidade = len(texto) / area * 1000
     try:
-        n_drawings = sum(1 + len(d.get("items", [])) // 3 for d in page.get_drawings() if d["rect"].intersects(rect))
+        n_drawings = sum(
+            1 + len(d.get("items", [])) // 3
+            for d in page.get_drawings()
+            if (d["rect"] + (-1, -1, 1, 1)).intersects(rect)
+        )
         if n_drawings >= 10:
             threshold = max(threshold, 12.0)
         elif n_drawings >= 5:
@@ -56,11 +60,12 @@ def analisar_layout_pagina(page, mid_x):
     pct_cruzam = (linhas_cruzam / total_linhas * 100) if total_linhas > 0 else 0
     tem_questoes_paralelas = any(abs(ly - ry) < 150.0 for ly in headers_left for ry in headers_right)
     txt_page_low = page.get_text("text").lower()
-    eh_dissertativa = (
+    tem_questao_objetiva = bool(re.search(r"\bquest[ãa]o\s+\d+\b", txt_page_low))
+    tem_linha_resolucao = bool(re.search(r"(?:^|\n)\s*resolu[çc][ãa]o\b", txt_page_low))
+    eh_dissertativa = (not tem_questao_objetiva) and (
         ("resolução (será" in txt_page_low)
         or ("resolucao (sera" in txt_page_low)
-        or ("resolução" in txt_page_low and ("dentro" in txt_page_low or "consi" in txt_page_low or "rascunho" in txt_page_low))
-        or ("resolucao" in txt_page_low and ("dentro" in txt_page_low or "consi" in txt_page_low or "rascunho" in txt_page_low))
+        or (tem_linha_resolucao and ("dentro" in txt_page_low or "consi" in txt_page_low or "rascunho" in txt_page_low))
     )
     if eh_dissertativa:
         return True, 0.0
@@ -536,12 +541,40 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
         rects_vetoriais = []
         frac_lines = []
 
+        # Pré-coleta linhas puramente verticais (w == 0, h >= 8) para detectar grades/tabelas vetoriais
+        # sem capturar sublinhados isolados de texto.
+        grid_margin_top = page_height * 0.045
+        grid_margin_bottom = page_height * 0.97 if not res_y_ranges else margin_bottom
+        vert_grid_lines = []
+        for d in drawings:
+            r0 = d["rect"]
+            if r0.width < 1.0 and 8.0 <= r0.height <= 220.0:
+                if not (r0.y1 <= grid_margin_top or r0.y0 >= grid_margin_bottom):
+                    if not (r0.x0 > page.rect.width - 45):
+                        vert_grid_lines.append(fitz.Rect(r0.x0 - 2.0, r0.y0 - 2.0, r0.x1 + 2.0, r0.y1 + 2.0))
+
         for d in drawings:
             r = d["rect"]
+            is_grid_line = False
             if r.is_empty:
-                continue
-            if r.y1 <= margin_top or (r.y0 < page_height * 0.095 and r.y1 < page_height * 0.14) or r.y0 >= margin_bottom:
-                continue
+                if r.width < 1.0 and 8.0 <= r.height <= 220.0:
+                    r = fitz.Rect(r.x0 - 0.5, r.y0, r.x1 + 0.5, r.y1)
+                    is_grid_line = True
+                elif r.height < 1.0 and 8.0 <= r.width <= 220.0 and vert_grid_lines:
+                    r_probe = fitz.Rect(r.x0 - 2.0, r.y0 - 2.0, r.x1 + 2.0, r.y1 + 2.0)
+                    if any(v.intersects(r_probe) for v in vert_grid_lines):
+                        r = fitz.Rect(r.x0, r.y0 - 0.5, r.x1, r.y1 + 0.5)
+                        is_grid_line = True
+                    else:
+                        continue
+                else:
+                    continue
+            if is_grid_line:
+                if r.y1 <= grid_margin_top or r.y0 >= grid_margin_bottom:
+                    continue
+            else:
+                if r.y1 <= margin_top or (r.y0 < page_height * 0.095 and r.y1 < page_height * 0.14) or r.y0 >= margin_bottom:
+                    continue
             # Ignorar faixas verticais estreitas de margem e linhas divisórias de página/coluna
             if r.x0 > page.rect.width - 45 and r.width < 25:
                 continue
@@ -562,12 +595,12 @@ def extrair_imagens(doc, output_dir="imgs", prefixo=""):
             if "QUESTÃO" in txt_r.upper() or re.search(r"QUEST[ÃA]O\s+\d+|^\s*\d+\.\s+[A-Za-zÀ-ÿ]", txt_r, re.IGNORECASE):
                 continue
 
-            # Detectar linhas de fração matemáticas (linhas horizontais finas)
-            if 0.3 <= r.height <= 3.0 and 8 <= r.width <= 150:
+            # Detectar linhas de fração matemáticas (linhas horizontais finas que não fazem parte de grade/tabela)
+            if not is_grid_line and 0.3 <= r.height <= 3.0 and 8 <= r.width <= 150:
                 frac_lines.append(r)
                 continue
 
-            if r.width < 4 and r.height < 4:
+            if not is_grid_line and r.width < 4 and r.height < 4:
                 continue
             rects_vetoriais.append(r)
 
